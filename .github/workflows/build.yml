@@ -175,4 +175,3 @@ jobs:
             adb shell monkey -p com.lastwave.app -c android.intent.category.LAUNCHER 1
             sleep 30
             adb shell pidof com.lastwave.app
-            
