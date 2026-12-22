@@ -1,0 +1,304 @@
+package com.lastwave.app.ui.common
+
+import androidx.activity.BackEventCompat
+import androidx.activity.OnBackPressedDispatcher
+import androidx.activity.OnBackPressedDispatcherOwner
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
+import androidx.activity.compose.PredictiveBackHandler
+import androidx.compose.animation.core.Animatable
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.lerp
+import androidx.lifecycle.Lifecycle
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+
+/**
+ * Optional host callback provided by parent containers (such as LastWaveNavHost)
+ * so underlying destinations stay placed while a predictive back drag is active.
+ */
+val LocalPredictiveBackProgressSink = compositionLocalOf<((Float) -> Unit)?> { null }
+val LocalPredictiveBackCommitSink = compositionLocalOf<((Boolean) -> Unit)?> { null }
+
+internal data class PredictiveBackTransform(
+    val scale: Float,
+    val translationX: Float,
+    val translationY: Float,
+    val cornerRadius: Dp,
+)
+
+/**
+ * Computes Predictive Back container transform parameters:
+ * - Scales down to 92% around the center.
+ * - Shifts in the swipe direction (right for EDGE_LEFT, left for EDGE_RIGHT) so
+ *   the underlying screen is clearly visible in the opened edge gap.
+ * - Gently tracks vertical drag origin without pushing the card off-screen.
+ */
+internal fun computePredictiveBackTransform(
+    progress: Float,
+    swipeEdge: Int,
+    touchYFraction: Float,
+    widthPx: Float,
+    heightPx: Float,
+    edgeMarginPx: Float,
+): PredictiveBackTransform {
+    val p = progress.coerceIn(0f, 1f)
+    if (p <= 0f) {
+        return PredictiveBackTransform(
+            scale = 1f,
+            translationX = 0f,
+            translationY = 0f,
+            cornerRadius = 0.dp,
+        )
+    }
+    val scale = 1f - 0.08f * p
+    val maxShiftX = (0.16f * widthPx.coerceAtLeast(1f) - edgeMarginPx).coerceAtLeast(0f)
+    val swipeDir = if (swipeEdge == BackEventCompat.EDGE_RIGHT) -1f else 1f
+    val maxShiftY = (0.05f * heightPx.coerceAtLeast(1f) - edgeMarginPx).coerceAtLeast(0f)
+    val verticalBias = ((touchYFraction - 0.5f) * 2f).coerceIn(-1f, 1f)
+    return PredictiveBackTransform(
+        scale = scale,
+        translationX = swipeDir * maxShiftX * p,
+        translationY = verticalBias * maxShiftY * 0.5f * p,
+        cornerRadius = lerp(0.dp, 28.dp, p),
+    )
+}
+
+/**
+ * Wraps a pushed screen or overlay with Material 3 Predictive Back visuals:
+ * as the user drags from either screen edge, the surface scales down toward 90%,
+ * rounds its corners to 28dp, and shifts away from the swiped edge while dimming
+ * a scrim over whatever sits underneath.
+ */
+@Composable
+fun PredictiveBackScreen(
+    onBack: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    backgroundColor: Color = MaterialTheme.colorScheme.background,
+    cardBackgroundColor: Color = Color.Unspecified,
+    resetKey: Any? = Unit,
+    animateCommitExit: Boolean = true,
+    onProgress: ((Float) -> Unit)? = null,
+    onPredictiveCommit: (() -> Unit)? = null,
+    content: @Composable () -> Unit,
+) {
+    val progress = remember { Animatable(0f) }
+    val commitExit = remember { Animatable(0f) }
+    val gestureScope = rememberCoroutineScope()
+    var resetJob by remember { mutableStateOf<Job?>(null) }
+    var committing by remember { mutableStateOf(false) }
+
+    var edge by remember { mutableIntStateOf(BackEventCompat.EDGE_LEFT) }
+    var touchYFraction by remember { mutableFloatStateOf(0.5f) }
+    var containerHeightPx by remember { mutableFloatStateOf(1f) }
+
+    val latestOnBack by rememberUpdatedState(onBack)
+    val latestOnProgress by rememberUpdatedState(onProgress)
+    val latestOnPredictiveCommit by rememberUpdatedState(onPredictiveCommit)
+    val progressSink = LocalPredictiveBackProgressSink.current
+    val latestSink by rememberUpdatedState(progressSink)
+    val commitSink = LocalPredictiveBackCommitSink.current
+    val latestCommitSink by rememberUpdatedState(commitSink)
+
+    val notifyProgress: (Float) -> Unit = { value ->
+        latestOnProgress?.invoke(value)
+        latestSink?.invoke(value)
+    }
+
+    LaunchedEffect(enabled, resetKey) {
+        if (!committing && (!enabled || progress.value > 0f || commitExit.value > 0f)) {
+            progress.snapTo(0f)
+            commitExit.snapTo(0f)
+            notifyProgress(0f)
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            notifyProgress(0f)
+        }
+    }
+
+    PredictiveBackHandler(enabled = enabled) { backEvents ->
+        resetJob?.cancelAndJoin()
+        resetJob = null
+        committing = false
+        commitExit.snapTo(0f)
+        var committed = false
+        var hadDragProgress = false
+        try {
+            backEvents.collect { event ->
+                if (event.progress > 0f) hadDragProgress = true
+                edge = event.swipeEdge
+                touchYFraction = (event.touchY / containerHeightPx.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                progress.snapTo(event.progress)
+                notifyProgress(event.progress)
+            }
+            committed = true
+            // Skip the predictive exit slide when Back completed without drag progress
+            // (e.g. three-button navigation) so hosts never animate over a blank background.
+            if (animateCommitExit && hadDragProgress) {
+                // Smoothly slide the opaque rounded card all the way off-screen before popping
+                // so the underlying page is revealed cleanly without fading or flashing.
+                committing = true
+                commitExit.animateTo(1f, ExpressiveMotion.effectsDefault())
+                latestCommitSink?.invoke(true)
+                latestOnPredictiveCommit?.invoke()
+                latestOnBack()
+                // Run the reset in gestureScope so flipping enabled = false in latestOnBack()
+                // does not cancel the 2-frame hold and strand commitExit at 1f.
+                gestureScope.launch {
+                    withFrameNanos { }
+                    withFrameNanos { }
+                    progress.snapTo(0f)
+                    commitExit.snapTo(0f)
+                    notifyProgress(0f)
+                    committing = false
+                }
+            } else {
+                latestOnBack()
+                progress.snapTo(0f)
+                commitExit.snapTo(0f)
+                notifyProgress(0f)
+                committing = false
+            }
+        } finally {
+            if (!committed && progress.value > 0f) {
+                resetJob = gestureScope.launch {
+                    progress.animateTo(0f, ExpressiveMotion.spatialSlow()) {
+                        notifyProgress(value)
+                    }
+                    notifyProgress(0f)
+                }
+            }
+        }
+    }
+
+    Box(
+        modifier
+            .fillMaxSize()
+            .then(if (backgroundColor != Color.Transparent) Modifier.background(backgroundColor) else Modifier)
+            .onGloballyPositioned { coords -> containerHeightPx = coords.size.height.toFloat() },
+    ) {
+        if (backgroundColor == Color.Transparent) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        val p = progress.value
+                        val exit = commitExit.value
+                        val ramp = (p * 4f).coerceIn(0f, 1f)
+                        alpha = if (p > 0f) ramp * 0.22f * (1f - p) * (1f - exit) else 0f
+                    }
+                    .background(Color.Black),
+            )
+        }
+        val resolvedCardBg = when {
+            cardBackgroundColor != Color.Unspecified -> cardBackgroundColor
+            backgroundColor != Color.Transparent -> backgroundColor
+            else -> Color.Transparent
+        }
+        Box(
+            Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    val p = progress.value
+                    val exit = commitExit.value
+                    if (p > 0f || exit > 0f) {
+                        val transform = computePredictiveBackTransform(
+                            progress = p,
+                            swipeEdge = edge,
+                            touchYFraction = touchYFraction,
+                            widthPx = size.width,
+                            heightPx = size.height,
+                            edgeMarginPx = 8.dp.toPx(),
+                        )
+                        val swipeDir = if (edge == BackEventCompat.EDGE_RIGHT) -1f else 1f
+                        val targetExitX = swipeDir * size.width * 1.05f
+                        scaleX = transform.scale
+                        scaleY = transform.scale
+                        transformOrigin = TransformOrigin(0.5f, 0.5f)
+                        translationX = transform.translationX + (targetExitX - transform.translationX) * exit
+                        translationY = transform.translationY * (1f - exit)
+                        alpha = 1f
+                        shape = RoundedCornerShape(transform.cornerRadius.coerceAtLeast(28.dp * exit))
+                        clip = true
+                        shadowElevation = 24f
+                    } else {
+                        scaleX = 1f
+                        scaleY = 1f
+                        translationX = 0f
+                        translationY = 0f
+                        alpha = 1f
+                        clip = false
+                        shadowElevation = 0f
+                    }
+                }
+                .then(if (resolvedCardBg != Color.Transparent) Modifier.background(resolvedCardBg) else Modifier),
+        ) {
+            CompositionLocalProvider(
+                LocalPredictiveBackProgressSink provides null,
+                LocalPredictiveBackCommitSink provides null,
+            ) {
+                content()
+            }
+        }
+    }
+}
+
+/**
+ * Suppresses back handlers inside [content] while [suppressed] is true by routing them
+ * to a disconnected [OnBackPressedDispatcher] that is never attached to the window.
+ */
+@Composable
+fun BackDispatchGate(
+    suppressed: Boolean,
+    content: @Composable () -> Unit,
+) {
+    val realOwner = LocalOnBackPressedDispatcherOwner.current
+    if (realOwner == null) {
+        content()
+        return
+    }
+    val suppressedOwner = remember(realOwner) {
+        createSuppressedBackDispatcherOwner(realOwner.lifecycle)
+    }
+    val activeOwner = if (suppressed) suppressedOwner else realOwner
+    CompositionLocalProvider(
+        LocalOnBackPressedDispatcherOwner provides activeOwner,
+        content = content,
+    )
+}
+
+internal fun createSuppressedBackDispatcherOwner(
+    lifecycle: Lifecycle,
+): OnBackPressedDispatcherOwner = object : OnBackPressedDispatcherOwner {
+    override val lifecycle: Lifecycle = lifecycle
+    override val onBackPressedDispatcher: OnBackPressedDispatcher = OnBackPressedDispatcher()
+}
