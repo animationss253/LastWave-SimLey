@@ -1,464 +1,164 @@
-name: Build LastWave APK
-
-on:
-  push:
-    branches: [ main, master, 'feat/**', 'feature/**' ]
-    paths-ignore:
-      - '**.md'
-      - 'Screenshot/**'
-  pull_request:
-    branches: [ main, master ]
-    paths-ignore:
-      - '**.md'
-      - 'Screenshot/**'
-  workflow_dispatch:
-    inputs:
-      build_only:
-        description: Build the APK without running regression tests
-        type: boolean
-        default: false
-
-env:
-  CMAKE_BUILD_PARALLEL_LEVEL: ${{ vars.USE_BLACKSMITH != 'false' && '32' || '4' }}
-  GRADLE_MAX_WORKERS: ${{ vars.USE_BLACKSMITH != 'false' && '32' || '4' }}
-  GRADLE_HEAP: ${{ vars.USE_BLACKSMITH != 'false' && '-Xmx10g' || '-Xmx6g' }}
-  KOTLIN_HEAP: ${{ vars.USE_BLACKSMITH != 'false' && '-Xmx4g' || '-Xmx3g' }}
-  NINJA_STATUS: "[%f/%t %es] "
-  CCACHE_DIR: ${{ github.workspace }}/.ccache
-  CCACHE_MAXSIZE: 500M
-  CCACHE_COMPILERCHECK: content
-  CCACHE_BASEDIR: ${{ github.workspace }}
-
-# A newer push to the same PR or feature branch tests a newer commit, so the
-# older run is cancelled. main/master pushes and manual runs never share a group.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref_name != 'main' && github.ref_name != 'master' && github.ref) || github.run_id }}
-  cancel-in-progress: true
-
+name: Build LastWave with autoplay
+on: workflow_dispatch
 jobs:
-  # A push to a branch with an open PR into main/master also starts a
-  # pull_request run on the same commit, which tests it merged with the base
-  # and uploads the same APK. The push run then repeats it, so skip it.
-  # GitHub starts no pull_request run while the PR has merge conflicts, so only
-  # a PR known to be mergeable covers the push. Mergeability is recomputed after
-  # each push and reads UNKNOWN meanwhile, hence the short retry.
-  pr-covered:
-    name: Check for an open PR run
-    if: ${{ github.event_name == 'push' && github.ref_name != 'main' && github.ref_name != 'master' }}
-    runs-on: ${{ vars.USE_BLACKSMITH != 'false' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      covered: ${{ steps.pr.outputs.covered }}
-    steps:
-      - id: pr
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BRANCH: ${{ github.ref_name }}
-        run: |
-          covered=false
-          for attempt in 1 2 3 4 5; do
-            states=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --state open \
-              --json baseRefName,isCrossRepository,mergeable \
-              --jq '.[] | select(.isCrossRepository | not) | select(.baseRefName == "main" or .baseRefName == "master") | .mergeable') || break
-            if grep -qx MERGEABLE <<< "$states"; then covered=true; break; fi
-            grep -qx UNKNOWN <<< "$states" || break
-            sleep 5
-          done
-          echo "covered=$covered" >> "$GITHUB_OUTPUT"
-
-  regression-tests:
-    name: Regression Unit Tests
-    needs: pr-covered
-    if: ${{ !cancelled() && needs.pr-covered.outputs.covered != 'true' && !inputs.build_only && github.ref_name != 'feature/android-tv' && github.head_ref != 'feature/android-tv' && !startsWith(github.ref_name, 'feature/wear-os') && !startsWith(github.head_ref, 'feature/wear-os') }}
-    runs-on: ${{ vars.USE_BLACKSMITH != 'false' && 'blacksmith-32vcpu-ubuntu-2404' || 'ubuntu-latest' }}
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 1
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        with:
-          java-version: '17'
-          distribution: 'temurin'
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v6
-        with:
-          cache-read-only: ${{ github.event_name == 'pull_request' }}
-
-      - name: Cache Android build cache
-        uses: actions/cache@v4
-        with:
-          path: ~/.android/build-cache
-          key: ${{ runner.os }}-android-build-cache-${{ hashFiles('gradle/libs.versions.toml', '**/build.gradle.kts') }}
-          restore-keys: ${{ runner.os }}-android-build-cache-
-
-      - name: Grant Gradle execute permission
-        run: chmod +x gradlew
-
-      - name: Verify download, playback and scrobbler regressions
-        run: >-
-          ./gradlew :app:testDebugUnitTest
-          --tests 'com.lastwave.app.data.download.YouTubeDownloadResolverTest'
-          --tests 'com.lastwave.app.data.download.TrackDownloadTransferTest'
-          --tests 'com.lastwave.app.data.download.DownloadPayloadValidationTest'
-          --tests 'com.lastwave.app.data.music.AwaitSharedStreamTest'
-          --tests 'com.lastwave.app.data.music.YtMusicRecommendationsTest'
-          --tests 'com.lastwave.app.data.discover.*'
-          --tests 'com.lastwave.app.data.canvas.*'
-          --tests 'com.lastwave.app.data.newreleases.*'
-          --tests 'com.lastwave.app.ui.feed.*'
-          --tests 'com.lastwave.app.ui.home.*'
-          --tests 'com.lastwave.app.data.repository.LocalStatsRepositoryTest'
-          --tests 'com.lastwave.app.data.repository.ArtworkAccentPickTest'
-          --tests 'com.lastwave.app.ui.search.*'
-          --tests 'com.lastwave.app.ui.theme.*'
-          --tests 'com.lastwave.app.data.local.*'
-          --tests 'com.lastwave.app.data.queue.*'
-          --tests 'com.lastwave.app.ui.stats.*'
-          --tests 'com.lastwave.app.data.generate.*'
-          --tests 'com.lastwave.app.ui.genres.*'
-          --tests 'com.lastwave.app.ui.player.QueueFeaturesTest'
-          --tests 'com.lastwave.app.playback.QueueDisplayNumbersTest'
-          --tests 'com.lastwave.app.playback.PlayNextOrderTest'
-          --tests 'com.lastwave.app.data.playlist.TrackLikeControllerTest'
-          --tests 'com.lastwave.app.data.recommend.*'
-          --tests 'com.lastwave.app.data.download.ClearAllDownloadsTest'
-          --tests 'com.lastwave.app.data.download.AudioRestoreScanTest'
-          --tests 'com.lastwave.app.data.download.Mp4FlacRemuxerTest'
-          --tests 'com.lastwave.app.data.download.Fmp4IndexBuilderTest'
-          --tests 'com.lastwave.app.playback.ChunkedRangeDataSourceTest'
-          --tests 'com.lastwave.app.playback.QualifiedListenTest'
-          --tests 'com.lastwave.app.data.music.PlaybackCandidateRaceTest'
-          --tests 'com.lastwave.app.playback.automix.*'
-          --tests 'com.lastwave.app.playback.PlaybackPauseFadeTest'
-          --tests 'com.lastwave.app.playback.PlaybackDiagnosticsTest'
-          --tests 'com.lastwave.app.playback.DirectOpenRetryTest'
-          --tests 'com.lastwave.app.playback.NativeProcessingAudioSinkFallbackTest'
-          --tests 'com.lastwave.app.playback.ZeroVolumePlaybackObserverTest'
-          --tests 'com.lastwave.app.playback.haptics.*'
-          --tests 'com.lastwave.app.diagnostics.*'
-          --tests 'com.lastwave.app.data.scrobbler.*'
-          --tests 'com.lastwave.app.data.network.*'
-          --tests 'com.lastwave.app.data.lyrics.LyricsTranslationTest'
-          --tests 'com.lastwave.app.data.repository.ScrobbleRepositoryTest'
-          --tests 'com.lastwave.app.data.backup.BackupScrobblerCredentialsTest'
-          --tests 'com.lastwave.app.ui.settings.SettingsClearAllDataTest'
-          --tests 'com.lastwave.app.ui.wrapped.components.WrappedPaletteHueTest'
-          --tests 'com.lastwave.app.util.*'
-          :core:testDebugUnitTest --tests 'com.lastwave.core.*'
-          -Dorg.gradle.jvmargs="${GRADLE_HEAP} -XX:+UseParallelGC -XX:MaxMetaspaceSize=1g"
-          -Dkotlin.daemon.jvmargs="${KOTLIN_HEAP} -XX:+UseParallelGC"
-          --parallel --build-cache --max-workers="${GRADLE_MAX_WORKERS}" --profile --stacktrace
-
-      - name: Print slowest Gradle tasks
-        if: always()
-        run: |
-          python3 - <<'PY'
-          import glob, os, re
-          reports = sorted(glob.glob("build/reports/profile/profile-*.html"))
-          if not reports:
-              raise SystemExit(0)
-          html = open(reports[-1], encoding="utf-8", errors="ignore").read()
-          m = re.search(r"<h2>Task Execution</h2>.*?<table>(.*?)</table>", html, re.S)
-          if not m:
-              raise SystemExit(0)
-          rows = re.findall(r"<tr>\s*<td[^>]*>(.*?)</td>\s*<td class=\"numeric\">(.*?)</td>", m.group(1), re.S)
-          tasks = []
-          for t, d in rows:
-              name = re.sub(r"<[^>]+>", "", t).strip()
-              if name.count(":") >= 2:
-                  tasks.append((name, d.strip()))
-          lines = ["### Top 10 Slowest Gradle Tasks (Tests)", ""] + [f"- `{t}`: **{d}**" for t, d in tasks[:10]]
-          print("\n".join(lines))
-          summary = os.environ.get("GITHUB_STEP_SUMMARY")
-          if summary:
-              with open(summary, "a", encoding="utf-8") as f:
-                  f.write("\n".join(lines) + "\n")
-          PY
-
-      - name: Upload regression test results
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: Download-regression-test-results
-          path: |
-            app/build/reports/tests/testDebugUnitTest/
-            app/build/test-results/testDebugUnitTest/
-            app/build/automix-renders/
-          if-no-files-found: ignore
-
-  full-unit-tests:
-    name: Full Unit Test Sweep (report only)
-    needs: pr-covered
-    if: ${{ !cancelled() && needs.pr-covered.outputs.covered != 'true' && !inputs.build_only }}
-    # 186 of the 272 unit test classes are outside the --tests filters of
-    # regression-tests, so a regression in any of them is invisible until a
-    # release build or a user hits it. This job runs all of them and reports
-    # what breaks without gating a PR on a long tail nobody has triaged yet.
-    # Drop continue-on-error once the list is clean.
-    continue-on-error: true
-    runs-on: ${{ vars.USE_BLACKSMITH != 'false' && 'blacksmith-32vcpu-ubuntu-2404' || 'ubuntu-latest' }}
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 1
-
-      - name: Set up JDK 21
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        with:
-          # InnerTubeX ships Java 21 bytecode, which a JDK 17 test JVM cannot load.
-          java-version: '21'
-          distribution: 'temurin'
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v6
-        with:
-          cache-read-only: ${{ github.event_name == 'pull_request' }}
-
-      - name: Grant Gradle execute permission
-        run: chmod +x gradlew
-
-      - name: Run every unit test
-        id: unit-tests
-        env:
-          TEST_JAVA_VERSION: '21'
-        run: >-
-          ./gradlew :app:testDebugUnitTest :core:testDebugUnitTest :wear:testDebugUnitTest
-          -Dorg.gradle.jvmargs="${GRADLE_HEAP} -XX:+UseParallelGC -XX:MaxMetaspaceSize=1g"
-          -Dkotlin.daemon.jvmargs="${KOTLIN_HEAP} -XX:+UseParallelGC"
-          --parallel --build-cache --max-workers="${GRADLE_MAX_WORKERS}" --continue --stacktrace
-
-      - name: Summarise failures
-        if: always()
-        env:
-          GRADLE_OUTCOME: ${{ steps.unit-tests.outcome }}
-        run: |
-          python3 - <<'PY'
-          import glob, os, xml.etree.ElementTree as ET
-          modules = ["app", "core", "wear"]
-          rows, total, failed, missing = [], 0, 0, []
-          for module in modules:
-              paths = glob.glob(f"{module}/build/test-results/testDebugUnitTest/*.xml")
-              if not paths:
-                  # A module that failed to compile produces no report at all.
-                  # Counting only the modules that did run would read as "all
-                  # passed", so a missing module is reported as an incomplete
-                  # sweep instead.
-                  missing.append(module)
-                  continue
-              for path in paths:
-                  try:
-                      root = ET.parse(path).getroot()
-                  except ET.ParseError:
-                      continue
-                  for case in root.iter("testcase"):
-                      total += 1
-                      if case.find("failure") is not None or case.find("error") is not None:
-                          failed += 1
-                          rows.append(f"- `{case.get('classname')}.{case.get('name')}`")
-          lines = ["### Full unit test sweep", ""]
-          if missing:
-              lines.append(
-                  f"**Incomplete sweep:** no unit test results for {', '.join(missing)} "
-                  f"(Gradle outcome: {os.environ.get('GRADLE_OUTCOME', 'unknown')}). "
-                  "Those modules were not verified by this run."
-              )
-              lines.append("")
-          if total:
-              lines.append(f"{total - failed}/{total} passed, {failed} failed")
-          else:
-              lines.append("No test results were produced.")
-          lines.append("")
-          lines += rows[:200]
-          print("\n".join(lines))
-          summary = os.environ.get("GITHUB_STEP_SUMMARY")
-          if summary:
-              with open(summary, "a", encoding="utf-8") as handle:
-                  handle.write("\n".join(lines) + "\n")
-          PY
-
-      - name: Upload full unit test results
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: full-unit-test-results
-          path: |
-            app/build/test-results/testDebugUnitTest/
-            core/build/test-results/testDebugUnitTest/
-            wear/build/test-results/testDebugUnitTest/
-          if-no-files-found: ignore
-
   build:
-    name: Build Release APK
-    needs: pr-covered
-    if: ${{ !cancelled() && needs.pr-covered.outputs.covered != 'true' }}
-    runs-on: ${{ vars.USE_BLACKSMITH != 'false' && 'blacksmith-32vcpu-ubuntu-2404' || 'ubuntu-latest' }}
-    env:
-      SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
-      SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
-      ADDON_CLIENT_SECRET: ${{ secrets.ADDON_CLIENT_SECRET }}
-      RELEASE_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD || secrets.RELEASE_STORE_PASSWORD }}
-
+    runs-on: ubuntu-latest
     steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v4
         with:
-          fetch-depth: 1
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        with:
-          java-version: '17'
-          distribution: 'temurin'
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v6
-        with:
-          cache-read-only: ${{ github.event_name == 'pull_request' }}
-
-      - name: Cache Android build cache
-        uses: actions/cache@v4
-        with:
-          path: ~/.android/build-cache
-          key: ${{ runner.os }}-android-build-cache-${{ hashFiles('gradle/libs.versions.toml', '**/build.gradle.kts') }}
-          restore-keys: ${{ runner.os }}-android-build-cache-
-
-      - name: Setup ccache for NDK C/C++
-        uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: ${{ runner.os }}-ndk-release
-          max-size: 500M
-          # The verified static binary takes under a second; installing from apt
-          # first runs apt-get update, which took 12 s of this step on every run.
-          install: binary
-
-      - name: Cache CMake/NDK .cxx build state
-        uses: actions/cache@v4
-        with:
-          path: |
-            app/.cxx
-            audio/decent-usb-audio-driver/.cxx
-          key: ${{ runner.os }}-cxx-release-${{ hashFiles('app/src/main/cpp/CMakeLists.txt', 'app/src/main/cpp/**/*.cpp', 'app/src/main/cpp/**/*.h', 'audio/decent-usb-audio-driver/src/main/jni/**', 'app/build.gradle.kts', 'audio/decent-usb-audio-driver/build.gradle.kts') }}
-
-      - name: Grant Gradle execute permission
-        run: chmod +x gradlew
-
-      - name: Build Release APK
-        env:
-          ADDON_CLIENT_SECRET: ${{ secrets.ADDON_CLIENT_SECRET }}
-          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
-          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
-          RELEASE_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD || secrets.RELEASE_STORE_PASSWORD }}
-          RELEASE_KEY_ALIAS: ${{ secrets.ALIAS || secrets.RELEASE_KEY_ALIAS || 'release_key' }}
-          RELEASE_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || secrets.RELEASE_KEY_PASSWORD }}
-        run: >-
-          ./gradlew :app:assembleRelease
-          -Dorg.gradle.jvmargs="${GRADLE_HEAP} -XX:+UseParallelGC -XX:MaxMetaspaceSize=1g"
-          -Dkotlin.daemon.jvmargs="${KOTLIN_HEAP} -XX:+UseParallelGC"
-          --parallel --build-cache --max-workers="${GRADLE_MAX_WORKERS}" --profile --stacktrace
-
-      - name: Print slowest Gradle tasks
-        if: always()
+          repository: Clash-Projects/LastWave-native
+          ref: a26444650c7811c01a8fa744b6b49976fed0f8f5
+      - name: Apply SimLey changes
         run: |
-          python3 - <<'PY'
-          import glob, os, re
-          reports = sorted(glob.glob("build/reports/profile/profile-*.html"))
-          if not reports:
-              raise SystemExit(0)
-          html = open(reports[-1], encoding="utf-8", errors="ignore").read()
-          m = re.search(r"<h2>Task Execution</h2>.*?<table>(.*?)</table>", html, re.S)
-          if not m:
-              raise SystemExit(0)
-          rows = re.findall(r"<tr>\s*<td[^>]*>(.*?)</td>\s*<td class=\"numeric\">(.*?)</td>", m.group(1), re.S)
-          tasks = []
-          for t, d in rows:
-              name = re.sub(r"<[^>]+>", "", t).strip()
-              if name.count(":") >= 2:
-                  tasks.append((name, d.strip()))
-          lines = ["### Top 10 Slowest Gradle Tasks (Release APK)", ""] + [f"- `{t}`: **{d}**" for t, d in tasks[:10]]
-          print("\n".join(lines))
-          summary = os.environ.get("GITHUB_STEP_SUMMARY")
-          if summary:
-              with open(summary, "a", encoding="utf-8") as f:
-                  f.write("\n".join(lines) + "\n")
-          PY
-
-      - name: Stage Final APK
-        id: prep_apk
-        run: |
-          mkdir -p final_apk
-          VERSION=$(grep 'versionName = ' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
-          if [ -z "$VERSION" ]; then
-            VERSION="5.0.0"
-          fi
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-          echo "APP_VERSION=$VERSION" >> $GITHUB_ENV
-          echo "Building APK for LastWave v$VERSION"
-          if [ -f "app/build/outputs/apk/release/app-release-signed.apk" ]; then
-            cp app/build/outputs/apk/release/app-release-signed.apk final_apk/LastWave-v${VERSION}-release.apk
-          else
-            cp app/build/outputs/apk/release/app-release.apk final_apk/LastWave-v${VERSION}-release.apk
-          fi
-          ls -lh final_apk/
-
-      - name: Verify APK signature
-        run: |
-          SDKROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-          APKSIGNER=$(find "$SDKROOT/build-tools" -maxdepth 2 -name apksigner 2>/dev/null | head -n1)
-          if [ -z "$APKSIGNER" ]; then
-            echo "::warning::apksigner not found under $SDKROOT, skipping signature verification"
-          else
-            for apk in final_apk/*.apk; do
-              echo "Verifying $apk ..."
-              "$APKSIGNER" verify --print-certs "$apk" > /dev/null || { echo "::error::APK failed signature verification: $apk"; exit 1; }
-            done
-            echo "All APK signatures valid."
-          fi
-
-      - name: Upload Release APK
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: LastWave-v${{ steps.prep_apk.outputs.version }}-APK
-          path: final_apk/*.apk
-          if-no-files-found: error
-
-  wear-tests:
-    name: Wear OS & Sync Unit Tests
-    needs: pr-covered
-    if: ${{ !cancelled() && needs.pr-covered.outputs.covered != 'true' && !inputs.build_only }}
-    runs-on: ${{ vars.USE_BLACKSMITH != 'false' && 'blacksmith-32vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+          cat > /tmp/simley.patch <<'PATCH'
+          diff --git a/SIMLEY-NOTICE.md b/SIMLEY-NOTICE.md
+          new file mode 100644
+          index 0000000..c8240b8
+          --- /dev/null
+          +++ b/SIMLEY-NOTICE.md
+          @@ -0,0 +1,3 @@
+          +Modified version of LastWave (https://github.com/Clash-Projects/LastWave-native), commit a26444650c7811c01a8fa744b6b49976fed0f8f5.
+          +Changed by SimLey on 2026-12-23: autoplay on launch, its setting, and a startup song.
+          +Licensed under GPL-3.0; see LICENSE. Original copyright notices are unchanged. No warranty.
+          diff --git a/app/src/main/java/com/lastwave/app/MainActivity.kt b/app/src/main/java/com/lastwave/app/MainActivity.kt
+          index d24fdcb..6404304 100644
+          --- a/app/src/main/java/com/lastwave/app/MainActivity.kt
+          +++ b/app/src/main/java/com/lastwave/app/MainActivity.kt
+          @@ -153,6 +153,10 @@ open class MainShellActivity : androidx.fragment.app.FragmentActivity() {
+                           .onFailure { android.util.Log.e(STARTUP_TAG, "Auth callback ignored during startup", it) }
+                       handlePlaybackIntent(intent)
+                       handleNavigationIntent(intent)
+          +            lifecycleScope.launch {
+          +                val player = runCatching { musicPlayer.get() }.getOrNull() ?: return@launch
+          +                com.lastwave.app.playback.SimleyStartup.onLaunch(applicationContext, player, intent.action == Intent.ACTION_MAIN)
+          +            }
+                   }
+                   if (restoredState == null) {
+                       runCatching {
+          diff --git a/app/src/main/java/com/lastwave/app/playback/SimleyStartup.kt b/app/src/main/java/com/lastwave/app/playback/SimleyStartup.kt
+          new file mode 100644
+          index 0000000..b8eeca8
+          --- /dev/null
+          +++ b/app/src/main/java/com/lastwave/app/playback/SimleyStartup.kt
+          @@ -0,0 +1,47 @@
+          +// Added by SimLey on 2026-12-23. GPL-3.0-or-later, same as LastWave.
+          +package com.lastwave.app.playback
+          +
+          +import android.content.Context
+          +import kotlinx.coroutines.delay
+          +import kotlinx.coroutines.flow.first
+          +import kotlinx.coroutines.withTimeoutOrNull
+          +import kotlinx.serialization.json.Json
+          +
+          +object SimleyStartup {
+          +    private var launched = false
+          +    private var player: MusicPlayer? = null
+          +    private val json = Json { ignoreUnknownKeys = true }
+          +    private fun prefs(c: Context) = c.getSharedPreferences("simley_startup", Context.MODE_PRIVATE)
+          +
+          +    fun enabled(c: Context) = prefs(c).getBoolean("enabled", true)
+          +    fun setEnabled(c: Context, on: Boolean) = prefs(c).edit().putBoolean("enabled", on).apply()
+          +    fun songTitle(c: Context): String? = song(c)?.title
+          +    fun useCurrentSong(c: Context, on: Boolean) {
+          +        val current = player?.state?.value?.current
+          +        val edit = prefs(c).edit()
+          +        if (!on) edit.remove("song").apply()
+          +        else if (current != null) edit.putString("song", json.encodeToString(PlayableTrack.serializer(), current.persistable())).apply()
+          +    }
+          +    private fun song(c: Context): PlayableTrack? = prefs(c).getString("song", null)?.let {
+          +        runCatching { json.decodeFromString(PlayableTrack.serializer(), it) }.getOrNull()
+          +    }
+          +
+          +    /** Runs once per app process, so returning to the app never overrides a manual pause. */
+          +    suspend fun onLaunch(c: Context, p: MusicPlayer, autoplay: Boolean) {
+          +        player = p
+          +        if (launched) return
+          +        launched = true
+          +        p.restoreSessionAsyncIfNeeded()
+          +        val restored = withTimeoutOrNull(8000) { p.state.first { it.current != null } }
+          +        if (!autoplay || !enabled(c) || restored?.isPlaying == true) return
+          +        val pick = song(c)
+          +        if (pick != null) {
+          +            val i = restored?.queue?.indexOfFirst { it.title == pick.title && it.artist == pick.artist } ?: -1
+          +            if (i >= 0) p.seekToQueueItem(i) else p.play(pick, startRadio = false)
+          +        } else if (restored != null) p.resume() else return
+          +        // If that song cannot be played, try the next one in the queue
+          +        delay(12000)
+          +        val now = p.state.value
+          +        if (!now.isPlaying && now.error != null && now.queue.size > 1) p.next()
+          +    }
+          +}
+          diff --git a/app/src/main/java/com/lastwave/app/ui/settings/SettingsScreen.kt b/app/src/main/java/com/lastwave/app/ui/settings/SettingsScreen.kt
+          index 91ce4ec..6ae6c10 100644
+          --- a/app/src/main/java/com/lastwave/app/ui/settings/SettingsScreen.kt
+          +++ b/app/src/main/java/com/lastwave/app/ui/settings/SettingsScreen.kt
+          @@ -1163,6 +1163,37 @@ fun SettingsScreen(
+                                           position = position,
+                                       )
+                                   }
+          +                        add { position ->
+          +                            val app = LocalContext.current.applicationContext
+          +                            var on by remember { mutableStateOf(com.lastwave.app.playback.SimleyStartup.enabled(app)) }
+          +                            SettingsToggleCard(
+          +                                icon = Icons.Rounded.QueuePlayNext,
+          +                                iconContainer = MaterialTheme.colorScheme.secondaryContainer,
+          +                                iconTint = MaterialTheme.colorScheme.onSecondaryContainer,
+          +                                title = "Autoplay on launch",
+          +                                subtitle = "Start music when the app is opened",
+          +                                checked = on,
+          +                                onCheckedChange = { on = it; com.lastwave.app.playback.SimleyStartup.setEnabled(app, it) },
+          +                                position = position,
+          +                            )
+          +                        }
+          +                        add { position ->
+          +                            val app = LocalContext.current.applicationContext
+          +                            var title by remember { mutableStateOf(com.lastwave.app.playback.SimleyStartup.songTitle(app)) }
+          +                            SettingsToggleCard(
+          +                                icon = Icons.Rounded.QueuePlayNext,
+          +                                iconContainer = MaterialTheme.colorScheme.secondaryContainer,
+          +                                iconTint = MaterialTheme.colorScheme.onSecondaryContainer,
+          +                                title = "Startup song",
+          +                                subtitle = title ?: "Play a song, then turn this on",
+          +                                checked = title != null,
+          +                                onCheckedChange = {
+          +                                    com.lastwave.app.playback.SimleyStartup.useCurrentSong(app, it)
+          +                                    title = com.lastwave.app.playback.SimleyStartup.songTitle(app)
+          +                                },
+          +                                position = position,
+          +                            )
+          +                        }
+                                   add { position ->
+                                       SettingsToggleCard(
+                                           icon = QualityGlyphs.Crossfade,
+          PATCH
+          git apply --verbose /tmp/simley.patch
+          tar --exclude=.git -czf /tmp/source.tar.gz .
+      - uses: actions/upload-artifact@v4
+        with: { name: source-GPL3, path: /tmp/source.tar.gz }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+      - uses: actions/cache@v4
+        with: { path: ~/.android/debug.keystore, key: debug-keystore }
+      - run: chmod +x gradlew && ./gradlew :app:assembleDebug -PtargetAbis=arm64-v8a,x86_64 --stacktrace
+      - uses: actions/upload-artifact@v4
+        with: { name: LastWave-autoplay-apk, path: "app/build/outputs/apk/debug/*.apk" }
+  smoke-test:
+    needs: build
+    runs-on: ubuntu-latest
     steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@v4
+        with: { name: LastWave-autoplay-apk }
+      - name: Allow hardware acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
         with:
-          fetch-depth: 1
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        with:
-          java-version: '17'
-          distribution: 'temurin'
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v6
-        with:
-          cache-read-only: ${{ github.event_name == 'pull_request' }}
-
-      - name: Grant Gradle execute permission
-        run: chmod +x gradlew
-
-      - name: Run targeted Wear OS, core sync, and phone sync unit tests
-        run: >-
-          ./gradlew
-          :core:testDebugUnitTest --tests 'com.lastwave.core.sync.*'
-          :wear:testDebugUnitTest
-          :app:testDebugUnitTest --tests 'com.lastwave.app.sync.*'
-          -Dorg.gradle.jvmargs="${GRADLE_HEAP} -XX:+UseParallelGC -XX:MaxMetaspaceSize=1g"
-          -Dkotlin.daemon.jvmargs="${KOTLIN_HEAP} -XX:+UseParallelGC"
-          --parallel --build-cache --max-workers="${GRADLE_MAX_WORKERS}" --stacktrace
+          api-level: 34
+          arch: x86_64
+          script: |
+            adb install -g $(find . -name '*.apk' | head -1)
+            adb shell monkey -p com.lastwave.app -c android.intent.category.LAUNCHER 1
+            sleep 30
+            adb shell pidof com.lastwave.app
