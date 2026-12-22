@@ -37,10 +37,10 @@ jobs:
                        runCatching {
           diff --git a/app/src/main/java/com/lastwave/app/playback/SimleyStartup.kt b/app/src/main/java/com/lastwave/app/playback/SimleyStartup.kt
           new file mode 100644
-          index 0000000..b8eeca8
+          index 0000000..0fcc731
           --- /dev/null
           +++ b/app/src/main/java/com/lastwave/app/playback/SimleyStartup.kt
-          @@ -0,0 +1,47 @@
+          @@ -0,0 +1,49 @@
           +// Added by SimLey on 2026-12-23. GPL-3.0-or-later, same as LastWave.
           +package com.lastwave.app.playback
           +
@@ -51,7 +51,6 @@ jobs:
           +import kotlinx.serialization.json.Json
           +
           +object SimleyStartup {
-          +    private var launched = false
           +    private var player: MusicPlayer? = null
           +    private val json = Json { ignoreUnknownKeys = true }
           +    private fun prefs(c: Context) = c.getSharedPreferences("simley_startup", Context.MODE_PRIVATE)
@@ -69,18 +68,21 @@ jobs:
           +        runCatching { json.decodeFromString(PlayableTrack.serializer(), it) }.getOrNull()
           +    }
           +
-          +    /** Runs once per app process, so returning to the app never overrides a manual pause. */
+          +    /** Runs when the app screen is newly created, not when you return to it. */
           +    suspend fun onLaunch(c: Context, p: MusicPlayer, autoplay: Boolean) {
           +        player = p
-          +        if (launched) return
-          +        launched = true
           +        p.restoreSessionAsyncIfNeeded()
           +        val restored = withTimeoutOrNull(8000) { p.state.first { it.current != null } }
           +        if (!autoplay || !enabled(c) || restored?.isPlaying == true) return
           +        val pick = song(c)
           +        if (pick != null) {
           +            val i = restored?.queue?.indexOfFirst { it.title == pick.title && it.artist == pick.artist } ?: -1
-          +            if (i >= 0) p.seekToQueueItem(i) else p.play(pick, startRadio = false)
+          +            when {
+          +                // The current song only needs resuming; seeking to it did not start a restored session
+          +                i >= 0 && i == restored?.currentIndex -> p.resume()
+          +                i >= 0 -> p.seekToQueueItem(i)
+          +                else -> p.play(pick, startRadio = false)
+          +            }
           +        } else if (restored != null) p.resume() else return
           +        // If that song cannot be played, try the next one in the queue
           +        delay(12000)
@@ -140,9 +142,20 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
       - uses: actions/cache@v4
         with: { path: ~/.android/debug.keystore, key: debug-keystore }
-      - run: chmod +x gradlew && ./gradlew :app:assembleDebug -PtargetAbis=arm64-v8a,x86_64 --stacktrace
+      - name: Build release APK (fast, not debuggable)
+        env:
+          RELEASE_STORE_PASSWORD: android
+          RELEASE_KEY_ALIAS: androiddebugkey
+          RELEASE_KEY_PASSWORD: android
+        run: |
+          KS="$HOME/.android/debug.keystore"
+          mkdir -p "$HOME/.android"
+          [ -f "$KS" ] || keytool -genkeypair -keystore "$KS" -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=SimLey"
+          export RELEASE_STORE_FILE="$KS"
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease -PtargetAbis=arm64-v8a,x86_64 -Dorg.gradle.jvmargs="-Xmx6g -XX:MaxMetaspaceSize=1g" -Dkotlin.daemon.jvmargs=-Xmx3g --stacktrace
       - uses: actions/upload-artifact@v4
-        with: { name: LastWave-autoplay-apk, path: "app/build/outputs/apk/debug/*.apk" }
+        with: { name: LastWave-autoplay-apk, path: "app/build/outputs/apk/release/*.apk" }
   smoke-test:
     needs: build
     runs-on: ubuntu-latest
@@ -162,3 +175,4 @@ jobs:
             adb shell monkey -p com.lastwave.app -c android.intent.category.LAUNCHER 1
             sleep 30
             adb shell pidof com.lastwave.app
+            
